@@ -58,9 +58,9 @@ class S3Downloader:
             shutil.make_archive(base_name, 'zip', temp_dir)
             logging.info(f"Created zip file at {zip_file_path}")
 
-            # Delete source files in S3 after successful zip creation (optional)
+            # Delete source files and folder markers in S3 after successful zip creation (optional)
             if delete_source or self.delete_source:
-                s3_keys_to_delete = downloaded_keys
+                s3_keys_to_delete = [obj['Key'] for obj in response['Contents']]
                 if s3_keys_to_delete:
                     try:
                         self.s3_client.delete_objects(
