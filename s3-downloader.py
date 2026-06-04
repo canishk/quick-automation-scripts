@@ -37,8 +37,8 @@ class S3Downloader:
             downloaded_keys = []
             for obj in response['Contents']:
                 file_key = obj['Key']
-                # Skip if the key is just the prefix itself (folder marker)
-                if file_key.rstrip('/') == prefix.rstrip('/'):
+                # Skip if the key is just the prefix itself or a folder marker
+                if file_key.rstrip('/') == prefix.rstrip('/') or file_key.endswith('/'):
                     continue
                 # Create subdirectories if needed
                 relative_path = file_key[len(prefix):].lstrip('/')
@@ -58,9 +58,9 @@ class S3Downloader:
             shutil.make_archive(base_name, 'zip', temp_dir)
             logging.info(f"Created zip file at {zip_file_path}")
 
-            # Delete source files and folders in S3 after successful zip creation (optional)
+            # Delete source files in S3 after successful zip creation (optional)
             if delete_source or self.delete_source:
-                s3_keys_to_delete = [obj['Key'] for obj in response['Contents']]
+                s3_keys_to_delete = downloaded_keys
                 if s3_keys_to_delete:
                     try:
                         self.s3_client.delete_objects(
