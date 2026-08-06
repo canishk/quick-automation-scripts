@@ -2,11 +2,17 @@ import boto3
 import os
 import logging
 import shutil
-import tempfile
 import argparse
 import time
 import uuid
 from botocore.exceptions import ClientError, NoCredentialsError
+from tqdm import tqdm
+
+
+def _remove_if_exists(path):
+    if os.path.exists(path):
+        os.remove(path)
+
 
 class S3Downloader:
     def __init__(self, bucket_name, main_folder=None, delete_source=False, destination=None):
@@ -20,43 +26,76 @@ class S3Downloader:
         logging.basicConfig(level=logging.INFO)
 
     def zip_s3_files(self, bucket_name, prefix, zip_file_path, delete_source=False):
-        # Use a unique temp directory to avoid conflicts
         unique_id = str(uuid.uuid4())[:8]
         temp_dir = os.path.join(self.destination, f'temp_download_{unique_id}')
-        logging.info(f"Downloading files from bucket '{bucket_name}' with prefix '{prefix}' to temporary directory '{temp_dir}'...")
+        tqdm.write(f"Downloading files from bucket '{bucket_name}' with prefix '{prefix}'...")
         try:
-            # Create temp directory
             os.makedirs(temp_dir, exist_ok=True)
-            
-            # List objects in the specified S3 bucket and prefix
+
             response = self.s3_client.list_objects_v2(Bucket=bucket_name, Prefix=prefix)
             if 'Contents' not in response:
                 logging.warning(f"No files found in bucket '{bucket_name}' with prefix '{prefix}'")
                 return
 
-            downloaded_keys = []
+            downloadable = []
+            dot_file_keys = []
             for obj in response['Contents']:
                 file_key = obj['Key']
-                # Skip if the key is just the prefix itself or a folder marker
                 if file_key.rstrip('/') == prefix.rstrip('/') or file_key.endswith('/'):
                     continue
-                # Create subdirectories if needed
                 relative_path = file_key[len(prefix):].lstrip('/')
                 if not relative_path:
                     continue
-                local_file_path = os.path.join(temp_dir, relative_path)
-                os.makedirs(os.path.dirname(local_file_path), exist_ok=True)
-                logging.info(f"Downloading '{file_key}' to '{local_file_path}'...")
-                
-                # Download the file from S3 to the temporary directory
-                self.s3_client.download_file(bucket_name, file_key, local_file_path)
-                downloaded_keys.append(file_key)
-                logging.info(f"Downloaded {file_key} to {local_file_path}")
+                if os.path.basename(relative_path).startswith('.'):
+                    dot_file_keys.append(file_key)
+                    continue
+                downloadable.append((obj, file_key, relative_path))
 
-            # Create a zip file from the downloaded files
+            if not downloadable:
+                if dot_file_keys and (delete_source or self.delete_source):
+                    try:
+                        self.s3_client.delete_objects(
+                            Bucket=bucket_name,
+                            Delete={'Objects': [{'Key': key} for key in dot_file_keys]}
+                        )
+                        tqdm.write(f"Deleted {len(dot_file_keys)} dot-file(s) from S3 (skipped download)")
+                    except ClientError as e:
+                        logging.error(f"Failed to delete dot-files: {e}")
+                    return
+                logging.warning(f"No downloadable files in bucket '{bucket_name}' with prefix '{prefix}'")
+                return
+
+            if dot_file_keys:
+                tqdm.write(f"Skipping {len(dot_file_keys)} dot-file(s)")
+
+            for obj, file_key, relative_path in tqdm(downloadable, desc="Files", unit="file"):
+                local_file_path = os.path.join(temp_dir, relative_path)
+                parent_dir = os.path.dirname(local_file_path)
+                if parent_dir:
+                    os.makedirs(parent_dir, exist_ok=True)
+                _remove_if_exists(local_file_path)
+
+                byte_bar = tqdm(
+                    total=obj['Size'],
+                    unit='B',
+                    unit_scale=True,
+                    leave=False,
+                    desc=os.path.basename(relative_path),
+                )
+                try:
+                    self.s3_client.download_file(
+                        bucket_name,
+                        file_key,
+                        local_file_path,
+                        Callback=byte_bar.update,
+                    )
+                finally:
+                    byte_bar.close()
+
             base_name = zip_file_path.replace('.zip', '')
+            _remove_if_exists(zip_file_path)
             shutil.make_archive(base_name, 'zip', temp_dir)
-            logging.info(f"Created zip file at {zip_file_path}")
+            tqdm.write(f"Created zip file at {zip_file_path}")
 
             # Delete source files and folder markers in S3 after successful zip creation (optional)
             if delete_source or self.delete_source:
