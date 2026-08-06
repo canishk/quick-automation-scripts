@@ -39,9 +39,13 @@ class S3Downloader:
 
             downloadable = []
             dot_file_keys = []
+            folder_marker_keys = []
             for obj in response['Contents']:
                 file_key = obj['Key']
-                if file_key.rstrip('/') == prefix.rstrip('/') or file_key.endswith('/'):
+                if file_key.rstrip('/') == prefix.rstrip('/'):
+                    continue
+                if file_key.endswith('/'):
+                    folder_marker_keys.append(file_key)
                     continue
                 relative_path = file_key[len(prefix):].lstrip('/')
                 if not relative_path:
@@ -68,6 +72,7 @@ class S3Downloader:
             if dot_file_keys:
                 tqdm.write(f"Skipping {len(dot_file_keys)} dot-file(s)")
 
+            downloaded_keys = []
             for obj, file_key, relative_path in tqdm(downloadable, desc="Files", unit="file"):
                 local_file_path = os.path.join(temp_dir, relative_path)
                 parent_dir = os.path.dirname(local_file_path)
@@ -89,6 +94,7 @@ class S3Downloader:
                         local_file_path,
                         Callback=byte_bar.update,
                     )
+                    downloaded_keys.append(file_key)
                 finally:
                     byte_bar.close()
 
@@ -99,14 +105,14 @@ class S3Downloader:
 
             # Delete source files and folder markers in S3 after successful zip creation (optional)
             if delete_source or self.delete_source:
-                s3_keys_to_delete = [obj['Key'] for obj in response['Contents']]
+                s3_keys_to_delete = downloaded_keys + dot_file_keys + folder_marker_keys
                 if s3_keys_to_delete:
                     try:
                         self.s3_client.delete_objects(
                             Bucket=bucket_name,
                             Delete={'Objects': [{'Key': key} for key in s3_keys_to_delete]}
                         )
-                        logging.info(f"Deleted {len(s3_keys_to_delete)} source object(s) from bucket '{bucket_name}'")
+                        tqdm.write(f"Deleted {len(s3_keys_to_delete)} file(s) from S3 after successful zip")
                     except ClientError as e:
                         logging.error(f"Failed to delete source objects: {e}")
 
