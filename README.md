@@ -1,49 +1,34 @@
 # Google Drive Downloader
 
-A Python script to download files or folders from Google Drive using the `gdown` library. It supports automatic retries on network errors and can handle both individual files and entire folders.
+Download publicly shared files or folders from Google Drive using a share URL. No API key required for typical public links.
 
 ## Features
 
-- Download single files or entire folders from Google Drive (no 50-file limit for folders)
-- Automatic retry mechanism for network failures
-- Resume interrupted downloads
-- Command-line interface with options
+- Download single files or entire folders from public Google Drive URLs
+- No 50-file folder limit (uses gdown 6+)
+- Continuous downloads by default: resume partial files, skip complete files on re-run
+- Folder downloads skip individual files that lack public access after 2 attempts
+- Automatic retry on network and download failures
+- Optional `--overwrite` to force re-download existing files
+- Optional Google API key fallback if gdown folder listing fails
 
 ## Requirements
 
-- Python 3.6 or higher
-- Google API key (for folder downloads)
+- Python 3.10 or higher
 - Dependencies listed in `requirements.txt`
+
+The link must be shared as **Anyone with the link**. Private or restricted shares will fail.
 
 ## Installation
 
 1. Clone or download this repository.
-2. Install the required dependencies:
+2. Install dependencies:
 
    ```bash
    pip install -r requirements.txt
    ```
 
-3. Get a Google API key:
-   - Go to the [Google Cloud Console](https://console.cloud.google.com/)
-   - If you don't have a project, click "Create Project" and give it a name (e.g., "Drive Downloader")
-   - Select your new project from the project dropdown at the top
-   - In the left sidebar, go to "APIs & Services" > "Library"
-   - Search for "Google Drive API" and click on it
-   - Click "Enable" to enable the Google Drive API for your project
-   - Go to "APIs & Services" > "Credentials"
-   - Click "Create Credentials" > "API key"
-   - Copy the generated API key
-   - (Optional but recommended) Click "Restrict key" to add restrictions:
-     - Under "Application restrictions", select "None" or "HTTP referrers" if you want to limit usage
-     - Under "API restrictions", select "Restrict key" and check "Google Drive API"
-     - Click "Save"
-   - Use this API key with the `--api-key` parameter in the script
-   - **Important**: Keep your API key secure and don't share it publicly. Restrict it as described above for better security.
-
 ## Usage
-
-Run the script from the command line with the following syntax:
 
 ```bash
 python gdrive-download.py <URL> <OUTPUT_DIR> [OPTIONS]
@@ -51,13 +36,23 @@ python gdrive-download.py <URL> <OUTPUT_DIR> [OPTIONS]
 
 ### Arguments
 
-- `URL`: The Google Drive URL of the file or folder to download. For folders, use the shared folder URL.
-- `OUTPUT_DIR`: The local directory where the downloaded content will be saved.
+- `URL`: Google Drive share URL for a file or folder.
+- `OUTPUT_DIR`: Local directory where content is saved.
 
 ### Options
 
-- `--max-retries N`: Maximum number of retries on failure (default: 10). If a download fails due to network issues, the script will wait 30 seconds and retry up to this many times.
-- `--api-key KEY`: Google API key for accessing the Drive API (required for folder downloads).
+- `--max-retries N`: Retries on failure (default: 10). Waits 30 seconds between attempts.
+- `--overwrite`: Re-download all files, even if they already exist locally.
+- `--api-key KEY`: Optional fallback for folder listing via Drive API if gdown fails.
+
+By default, re-running the same command skips complete local files and resumes partial downloads.
+
+### Supported URL formats
+
+- `https://drive.google.com/file/d/FILE_ID/view?usp=sharing`
+- `https://drive.google.com/drive/folders/FOLDER_ID`
+- `https://drive.google.com/open?id=FILE_OR_FOLDER_ID`
+- `https://drive.google.com/uc?id=FILE_ID`
 
 ### Examples
 
@@ -67,23 +62,48 @@ Download a single file:
 python gdrive-download.py "https://drive.google.com/file/d/1ABC123.../view?usp=sharing" ./downloads
 ```
 
-Download a folder:
+Download a public folder:
 
 ```bash
-python gdrive-download.py "https://drive.google.com/drive/folders/1DEF456.../?usp=sharing" ./downloads --api-key YOUR_API_KEY
+python gdrive-download.py "https://drive.google.com/drive/folders/1DEF456.../?usp=sharing" ./downloads
 ```
 
-Download with custom retry count:
+Re-run after interruption (skips complete files, resumes partials):
 
 ```bash
-python gdrive-download.py "https://drive.google.com/file/d/1ABC123.../view?usp=sharing" ./downloads --max-retries 5
+python gdrive-download.py "https://drive.google.com/drive/folders/1DEF456.../" ./downloads
 ```
 
-## Notes
+Force full re-download:
 
-- For folder downloads, ensure the folder is publicly shared and provide a valid Google API key.
-- Google API keys are free for basic usage (up to certain limits), but you may need to enable billing for high-volume downloads.
-- If you get API errors, verify that the Google Drive API is enabled and the API key is correct and not restricted inappropriately.
-- Failed individual files in a folder download will be retried with alternative download methods before being skipped.
-- The script creates the output directory if it doesn't exist.
-- Downloads are resumed automatically if interrupted.
+```bash
+python gdrive-download.py "https://drive.google.com/drive/folders/1DEF456.../" ./downloads --overwrite
+```
+
+Folder download with API fallback:
+
+```bash
+python gdrive-download.py "https://drive.google.com/drive/folders/1DEF456.../" ./downloads --api-key YOUR_API_KEY
+```
+
+## Optional: Google API key (fallback only)
+
+Most public downloads work without an API key. Use `--api-key` only if folder download via gdown fails.
+
+1. Go to [Google Cloud Console](https://console.cloud.google.com/)
+2. Enable **Google Drive API** for your project
+3. Create an API key under **APIs & Services > Credentials**
+4. Restrict the key to Google Drive API (recommended)
+
+Keep your API key private. Do not commit it to version control.
+
+## Troubleshooting
+
+- **Permission denied / cannot retrieve folder contents**: Share setting must be "Anyone with the link", not restricted to specific users.
+- **Some files in a folder fail to download**: Folder downloads retry each restricted file twice, then skip it and continue. Re-run the same command to retry skipped files after fixing permissions.
+- **Daily download quota exceeded**: Google rate-limits anonymous downloads. Wait ~24 hours or host the file elsewhere.
+- **Large file stops mid-download**: Re-run the same command; partial files resume automatically.
+- **Need fresh copies of all files**: Re-run with `--overwrite`.
+- **API errors with `--api-key`**: Verify Drive API is enabled and the key is not over-restricted.
+
+The script creates `OUTPUT_DIR` if it does not exist.
