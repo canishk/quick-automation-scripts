@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
 import re
-import shutil
 import sys
 import unicodedata
 import zipfile
@@ -75,6 +76,19 @@ class FileEntry:
 
 
 @dataclass
+class ManifestRow:
+    capture_date: str
+    original_title: str
+    local_path: str
+    byte_size: int
+    sha256: str
+    sidecar_found: str
+    status: str
+    is_media: bool = True
+    sort_date: str = ""
+
+
+@dataclass
 class CopyReport:
     copied: int = 0
     skipped_album: int = 0
@@ -82,6 +96,24 @@ class CopyReport:
     skipped_edited: int = 0
     undated: list[str] = field(default_factory=list)
     dry_run_listed: int = 0
+    verified: int = 0
+    verify_failed: int = 0
+    manifest_rows: list[ManifestRow] = field(default_factory=list)
+
+
+DELETE_CHECKLIST_HEADER = """\
+IMPORTANT — read before deleting anything in Google Photos:
+
+- Takeout and this script do not delete anything in Google Photos.
+- Confirm the local files open correctly before deleting cloud copies.
+- Delete matching items at https://photos.google.com, then empty Trash only after you are sure.
+- If Google Photos backup is on, turn it off first if you want to keep copies on your phone.
+- Trash keeps items for 30 days; permanent delete cannot be undone, and Takeout cannot recover them.
+
+The list below includes ONLY files that passed full verification (size, SHA-256, readable).
+Do not delete items that failed verification or are not listed here.
+
+"""
 
 
 def normalize_path(path: str) -> str:
@@ -502,17 +534,218 @@ def unique_path(dest: Path) -> Path:
     raise RuntimeError(f"too many collisions for {dest}")
 
 
-def copy_entry(entry: FileEntry, dest: Path, dry_run: bool) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dry_run:
-        return
+def output_rel_path(dest: Path, output_root: Path) -> str:
+    return normalize_path(str(dest.relative_to(output_root)))
+
+
+def original_title(media: FileEntry, sidecar: Optional[FileEntry]) -> str:
+    if sidecar:
+        try:
+            data = json.loads(read_entry_bytes(sidecar).decode("utf-8"))
+            _, title = parse_json_metadata(data)
+            if title:
+                return title
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+            pass
+    return media.name
+
+
+def read_source_bytes(entry: FileEntry) -> bytes:
+    """Read source bytes; zip reads verify stored CRC."""
     if entry.in_zip:
-        with zipfile.ZipFile(entry.source_path, "r") as zf, zf.open(
-            entry.rel_path, "r"
-        ) as src, open(dest, "wb") as out:
-            shutil.copyfileobj(src, out)
+        with zipfile.ZipFile(entry.source_path, "r") as zf:
+            return zf.read(entry.rel_path)
+    return entry.source_path.read_bytes()
+
+
+def verified_copy(
+    entry: FileEntry,
+    dest: Path,
+    output_root: Path,
+    *,
+    capture_date: str,
+    title: str,
+    sidecar_found: str,
+    is_media: bool,
+    sort_date: str,
+) -> ManifestRow:
+    rel_out = output_rel_path(dest, output_root)
+    base_row = ManifestRow(
+        capture_date=capture_date,
+        original_title=title,
+        local_path=rel_out,
+        byte_size=0,
+        sha256="",
+        sidecar_found=sidecar_found,
+        status="failed",
+        is_media=is_media,
+        sort_date=sort_date,
+    )
+    try:
+        data = read_source_bytes(entry)
+    except zipfile.BadZipFile:
+        base_row.status = "failed:zip_crc"
+        return base_row
+    except OSError:
+        base_row.status = "failed:source_unreadable"
+        return base_row
+
+    source_size = len(data)
+    if source_size == 0:
+        base_row.status = "failed:source_empty"
+        return base_row
+    if source_size != entry.size:
+        base_row.status = "failed:source_size_mismatch"
+        base_row.byte_size = source_size
+        return base_row
+
+    source_sha = hashlib.sha256(data).hexdigest()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dest.write_bytes(data)
+        dest_size = dest.stat().st_size
+        if dest_size != source_size:
+            base_row.status = "failed:dest_size_mismatch"
+            base_row.byte_size = dest_size
+            return base_row
+        dest_data = dest.read_bytes()
+        if len(dest_data) == 0:
+            base_row.status = "failed:dest_empty"
+            return base_row
+        dest_sha = hashlib.sha256(dest_data).hexdigest()
+        if dest_sha != source_sha:
+            base_row.status = "failed:sha256_mismatch"
+            base_row.byte_size = dest_size
+            base_row.sha256 = dest_sha
+            return base_row
+    except OSError:
+        base_row.status = "failed:dest_unreadable"
+        return base_row
+
+    base_row.byte_size = source_size
+    base_row.sha256 = source_sha
+    base_row.status = "verified"
+    return base_row
+
+
+def write_manifest_csv(path: Path, rows: list[ManifestRow]) -> None:
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "capture_date",
+                "original_title",
+                "local_path",
+                "bytes",
+                "sha256",
+                "sidecar_found",
+                "status",
+            ]
+        )
+        for row in rows:
+            writer.writerow(
+                [
+                    row.capture_date,
+                    row.original_title,
+                    row.local_path,
+                    row.byte_size,
+                    row.sha256,
+                    row.sidecar_found,
+                    row.status,
+                ]
+            )
+
+
+def write_verify_report(path: Path, rows: list[ManifestRow]) -> None:
+    verified = [r for r in rows if r.status == "verified"]
+    failed = [r for r in rows if r.status != "verified"]
+    lines = [
+        "Takeout copy verification report",
+        "=" * 40,
+        f"Total copied items: {len(rows)}",
+        f"Verified: {len(verified)}",
+        f"Failed: {len(failed)}",
+        "",
+    ]
+    if failed:
+        lines.append("Failures:")
+        for row in failed:
+            lines.append(f"  {row.local_path}: {row.status}")
+        lines.append("")
+    lines.append("See manifest.csv for full detail.")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def write_delete_checklist(path: Path, rows: list[ManifestRow]) -> None:
+    media_ok = [
+        r
+        for r in rows
+        if r.is_media and r.status == "verified"
+    ]
+    media_ok.sort(key=lambda r: (r.sort_date, r.original_title.lower(), r.local_path))
+    by_date: dict[str, list[ManifestRow]] = {}
+    for row in media_ok:
+        by_date.setdefault(row.capture_date or "undated", []).append(row)
+
+    parts = [DELETE_CHECKLIST_HEADER.rstrip(), ""]
+    for date_key in sorted(by_date.keys()):
+        parts.append(f"## {date_key}")
+        for row in by_date[date_key]:
+            filename = PurePosixPath(row.local_path).name
+            parts.append(f"- {row.original_title}  ({filename})")
+        parts.append("")
+    path.write_text("\n".join(parts).rstrip() + "\n", encoding="utf-8")
+
+
+def record_copy(
+    report: CopyReport,
+    row: ManifestRow,
+) -> None:
+    report.manifest_rows.append(row)
+    if row.status == "verified":
+        report.verified += 1
+        report.copied += 1
     else:
-        shutil.copy2(entry.source_path, dest)
+        report.verify_failed += 1
+
+
+def copy_media_bundle(
+    report: CopyReport,
+    media: FileEntry,
+    sidecar: Optional[FileEntry],
+    dest_media: Path,
+    output_root: Path,
+    when: Optional[datetime],
+) -> None:
+    capture = when.strftime("%Y-%m-%d") if when else ""
+    sort_date = "undated" if when is None else capture
+    title = original_title(media, sidecar)
+    media_row = verified_copy(
+        media,
+        dest_media,
+        output_root,
+        capture_date=capture,
+        title=title,
+        sidecar_found="yes" if sidecar else "no",
+        is_media=True,
+        sort_date=sort_date,
+    )
+    record_copy(report, media_row)
+
+    if sidecar is None:
+        return
+    sc_dest = unique_path(dest_media.parent / sidecar_dest_name(sidecar))
+    sc_row = verified_copy(
+        sidecar,
+        sc_dest,
+        output_root,
+        capture_date=capture,
+        title=sidecar.name,
+        sidecar_found="n/a",
+        is_media=False,
+        sort_date=sort_date,
+    )
+    record_copy(report, sc_row)
 
 
 def sidecar_dest_name(sidecar: FileEntry) -> str:
@@ -602,6 +835,7 @@ def run(args: argparse.Namespace) -> CopyReport:
     if not zips and folder_root is None:
         raise SystemExit(f"No zip files or folder tree under {args.input}")
 
+    output_root = args.output.resolve()
     by_dir = build_index(zips, folder_root)
     report = CopyReport()
     sidecar_cache: dict[str, Optional[FileEntry]] = {}
@@ -640,17 +874,14 @@ def run(args: argparse.Namespace) -> CopyReport:
                 print(f"[undated] {media.rel_path} -> {dest_media}")
                 report.dry_run_listed += 1
             else:
-                copy_entry(media, dest_media, dry_run=False)
-                report.copied += 1
-                if sidecar:
-                    copy_entry(
-                        sidecar,
-                        unique_path(
-                            dest_media.parent
-                            / sidecar_dest_name(sidecar)
-                        ),
-                        dry_run=False,
-                    )
+                copy_media_bundle(
+                    report,
+                    media,
+                    sidecar,
+                    dest_media,
+                    output_root,
+                    when=None,
+                )
             continue
 
         if not matches_filter(when, args.filter_mode, args.filter_value):
@@ -667,11 +898,22 @@ def run(args: argparse.Namespace) -> CopyReport:
             report.dry_run_listed += 1
             continue
 
-        copy_entry(media, dest_media, dry_run=False)
-        report.copied += 1
-        if sidecar:
-            sc_dest = dest_media.parent / sidecar_dest_name(sidecar)
-            copy_entry(sidecar, unique_path(sc_dest), dry_run=False)
+        copy_media_bundle(
+            report,
+            media,
+            sidecar,
+            dest_media,
+            output_root,
+            when,
+        )
+
+    if not args.dry_run:
+        output_root.mkdir(parents=True, exist_ok=True)
+        write_manifest_csv(output_root / "manifest.csv", report.manifest_rows)
+        write_verify_report(output_root / "verify-report.txt", report.manifest_rows)
+        write_delete_checklist(
+            output_root / "delete-checklist.txt", report.manifest_rows
+        )
 
     return report
 
@@ -680,13 +922,21 @@ def main() -> None:
     args = parse_args()
     report = run(args)
     print(
-        f"\nSummary: copied={report.copied} "
+        f"\nSummary: verified={report.copied} "
+        f"verify_failed={report.verify_failed} "
         f"skipped_filter={report.skipped_filter} "
         f"skipped_album={report.skipped_album} "
         f"skipped_edited={report.skipped_edited}"
         + (f" dry_run_listed={report.dry_run_listed}" if args.dry_run else ""),
         file=sys.stderr,
     )
+    if not args.dry_run:
+        print(
+            f"Reports: {args.output / 'manifest.csv'}, "
+            f"{args.output / 'verify-report.txt'}, "
+            f"{args.output / 'delete-checklist.txt'}",
+            file=sys.stderr,
+        )
     if report.undated:
         print("\nUndated (filter active):", file=sys.stderr)
         for line in report.undated:
